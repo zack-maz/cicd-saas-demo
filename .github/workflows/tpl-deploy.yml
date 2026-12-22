@@ -214,8 +214,8 @@ jobs:
           result=$(grep -o 'RESULT=.*' deploy.out 2>/dev/null | tail -1 | cut -d= -f2)
           [ -z "$result" ] && result=failed
           [ "${{ steps.smoke.outcome }}" = "failure" ] && result=smoke-failed
-          chart=$(sed -n "s/^chart:[[:space:]]*//p" "$ENV_DIR/version.yaml")
-          digest=$(sed -n "s/^digest:[[:space:]]*//p" "$ENV_DIR/version.yaml")
+          chart=$(sed -n "s/^chart:[[:space:]]*//p" "$ENV_DIR/version.yaml" | tr -d "\"'")
+          digest=$(sed -n "s/^digest:[[:space:]]*//p" "$ENV_DIR/version.yaml" | tr -d "\"'")
           cp deploy-templates/scripts/record-deploy.sh /tmp/record-deploy.sh
           git config user.name deploy-bot
           git config user.email deploy-bot@users.noreply.github.com

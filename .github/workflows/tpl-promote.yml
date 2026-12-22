@@ -75,7 +75,7 @@ jobs:
           DIGEST: ${{ inputs.digest }}
         run: |
           test -f "$F" || { echo "::error::$F not found in env repo"; exit 1; }
-          yq -i ".chart = strenv(CHART) | .digest = strenv(DIGEST)" "$F"
+          yq -i '.chart = strenv(CHART) | .digest = strenv(DIGEST) | (.chart, .digest) style=""' "$F"
           git diff
 
       - name: Open the pull request
