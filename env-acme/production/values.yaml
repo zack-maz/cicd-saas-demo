@@ -1,0 +1,10 @@
+replicaCount: 3
+env:
+  LOG_LEVEL: info
+  BILLING_API_URL: https://billing.acme.example
+secretName: acme-pilot-secrets
+resources:
+  requests: {cpu: 200m, memory: 128Mi}
+  limits: {memory: 256Mi}
+imagePullSecrets:
+  - name: ghcr-pull   # provided by the platform (stood in by the deploy job on kind)

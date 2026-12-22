@@ -1,0 +1,33 @@
+# [acme-pilot] The only CI file a pilot owns. All steps live in the deploy templates.
+# Split-repo setup: `uses: our-org/deploy-templates/...@<commit sha>`, never @main.
+name: pilot-ci
+on:
+  push:
+    branches: [main]
+    paths: ['acme-pilot/**']     # env changes must not start a new build (that would loop)
+  pull_request:
+    paths: ['acme-pilot/**']
+
+jobs:
+  release:
+    uses: ./.github/workflows/tpl-release.yml
+    with:
+      name: acme-pilot
+      path: acme-pilot
+      push: ${{ github.event_name == 'push' }}
+    permissions:
+      contents: read
+      packages: write
+
+  promote-staging:
+    if: github.event_name == 'push'
+    needs: release
+    uses: ./.github/workflows/tpl-promote.yml
+    with:
+      env-repo: ${{ github.repository }}
+      env-path: env-acme
+      environment: staging
+      chart-version: ${{ needs.release.outputs.chart-version }}
+      digest: ${{ needs.release.outputs.digest }}
+      auto-merge: true
+    secrets: inherit

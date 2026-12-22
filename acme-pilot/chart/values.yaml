@@ -1,0 +1,28 @@
+# Safe defaults. Each environment overrides these in env-<client>/<env>/values.yaml.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/zack-maz/acme-pilot
+  # Set by the deploy job from <env>/version.yaml. When set, the pod runs repository@digest.
+  digest: ""
+  # Fallback only, e.g. local demos: repository:<tag or appVersion>.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+service:
+  port: 80
+
+# Plain, non-secret settings.
+env: {}
+
+# Secrets are referenced by name, never stored here.
+# The Secret is created by the target's secret manager (or SOPS on-prem).
+secretName: ""
+
+broken: false
+
+resources:
+  requests: {cpu: 50m, memory: 64Mi}
+  limits: {memory: 128Mi}

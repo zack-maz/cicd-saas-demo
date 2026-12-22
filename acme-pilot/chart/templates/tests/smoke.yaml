@@ -1,0 +1,14 @@
+# Run by the deploy job after staging deploys: helm test <release>
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ .Release.Name }}-smoke
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  containers:
+    - name: smoke
+      image: busybox:1.36
+      command: ["sh", "-c", "wget -qO- http://{{ .Release.Name }}:{{ .Values.service.port }}/healthz"]

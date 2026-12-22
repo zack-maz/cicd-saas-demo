@@ -1,0 +1,8 @@
+replicaCount: 1
+env:
+  LOG_LEVEL: debug
+  BILLING_API_URL: https://billing.staging.acme.example
+# Created by the cluster's secret manager integration (or SOPS on-prem). Referenced by name only.
+secretName: acme-pilot-secrets
+imagePullSecrets:
+  - name: ghcr-pull   # provided by the platform (stood in by the deploy job on kind)

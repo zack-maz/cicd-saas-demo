@@ -1,0 +1,104 @@
+# [deploy-templates] Stage 3: promotion is a pull request that changes one pinned version.
+# Staging PRs auto-merge once checks pass; production PRs wait for the named approver (CODEOWNERS).
+name: tpl-promote
+on:
+  workflow_call:
+    inputs:
+      env-repo:
+        description: owner/name of the client's environment repo (in this demo, this same repo)
+        required: true
+        type: string
+      env-path:
+        description: Folder in the env repo holding the environment folders
+        type: string
+        default: .
+      environment:
+        description: Folder to change, e.g. staging or production
+        required: true
+        type: string
+      chart-version:
+        required: true
+        type: string
+      digest:
+        required: true
+        type: string
+      auto-merge:
+        type: boolean
+        default: false
+      evidence:
+        description: Optional text for the PR body, e.g. the staging deploy-log line and run link
+        type: string
+        default: ""
+    secrets:
+      DEPLOY_BOT_CLIENT_ID:
+        required: true
+      DEPLOY_BOT_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Split owner/name
+        id: repo
+        env:
+          FULL: ${{ inputs.env-repo }}
+        run: |
+          echo "owner=${FULL%%/*}" >> "$GITHUB_OUTPUT"
+          echo "name=${FULL##*/}" >> "$GITHUB_OUTPUT"
+
+      # A GitHub App token, scoped to the env repo, so the PR triggers checks and is attributed to the bot.
+      # (A PR opened with the built-in GITHUB_TOKEN would never run the validate check.)
+      - name: Get a short-lived token for the env repo
+        id: token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.DEPLOY_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.DEPLOY_BOT_PRIVATE_KEY }}
+          owner: ${{ steps.repo.outputs.owner }}
+          repositories: ${{ steps.repo.outputs.name }}
+
+      - name: Check out the env repo
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.env-repo }}
+          token: ${{ steps.token.outputs.token }}
+
+      - name: Change the pinned version
+        env:
+          F: ${{ inputs.env-path }}/${{ inputs.environment }}/version.yaml
+          CHART: ${{ inputs.chart-version }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          test -f "$F" || { echo "::error::$F not found in env repo"; exit 1; }
+          yq -i ".chart = strenv(CHART) | .digest = strenv(DIGEST)" "$F"
+          git diff
+
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          CHART: ${{ inputs.chart-version }}
+          DIGEST: ${{ inputs.digest }}
+          AUTO: ${{ inputs.auto-merge }}
+          EVIDENCE: ${{ inputs.evidence }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          branch="promote/$ENVIRONMENT/$CHART"
+          git config user.name "deploy-bot"
+          git config user.email "deploy-bot@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -qam "Promote $ENVIRONMENT to $CHART"
+          git push -f -u origin "$branch"   # bot-owned branch; a re-run replaces it
+          body=$(printf 'Moves **%s** to chart `%s`.\n\nImage digest: `%s`\n\nOpened by: %s\n\n%s\n' \
+            "$ENVIRONMENT" "$CHART" "$DIGEST" "$SOURCE" "$EVIDENCE")
+          url=$(gh pr create --title "Promote $ENVIRONMENT to $CHART" --body "$body" --base main --head "$branch" \
+                || gh pr view "$branch" --json url -q .url)   # a re-run reuses the open PR
+          echo "Opened $url" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$AUTO" = "true" ]; then
+            gh pr merge "$url" --auto --squash --delete-branch
+          fi

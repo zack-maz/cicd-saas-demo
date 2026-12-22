@@ -1,0 +1,237 @@
+# [deploy-templates] Stage 4-5: merge equals deploy. Called by each client's env repo on push to main.
+# Deploys every environment folder the merge changed, then appends to the deploy log.
+#
+# DEMO TARGET: with target=kind, each job creates a throwaway Kubernetes cluster on the runner,
+# installs what the environment ran BEFORE this merge, then upgrades to the new pin. So the upgrade,
+# automatic rollback and smoke test are real Helm operations; the cluster just doesn't outlive the job.
+# For IBM Cloud, set target=cluster and fill in "Log in to the cluster" (IKS / OpenShift, via OIDC).
+name: tpl-deploy
+on:
+  workflow_call:
+    inputs:
+      client:
+        description: Short client name for the deploy log, e.g. acme
+        required: true
+        type: string
+      release:
+        description: Helm release name, e.g. acme-pilot
+        required: true
+        type: string
+      namespace:
+        required: true
+        type: string
+      chart:
+        description: Chart address without version, e.g. oci://ghcr.io/our-org/charts/acme-pilot
+        required: true
+        type: string
+      env-path:
+        description: Folder holding the environment folders (staging/, production/)
+        type: string
+        default: .
+      environment:
+        description: Force one environment (manual redeploy). Empty means "whatever the merge changed".
+        type: string
+        default: ""
+      target:
+        description: kind (throwaway cluster on the runner, for the demo) or cluster (a real one)
+        type: string
+        default: kind
+    secrets:
+      KUBECONFIG_B64:
+        description: Level 0 fallback for target=cluster. Prefer OIDC to your cloud.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      envs: ${{ steps.d.outputs.envs }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: d
+        env:
+          FORCED: ${{ inputs.environment }}
+          BEFORE: ${{ github.event.before }}
+          ENV_PATH: ${{ inputs.env-path }}
+        run: |
+          pinned() { [ -n "$(sed -n 's/^chart:[[:space:]]*//p' "$ENV_PATH/$1/version.yaml" | tr -d "\"'")" ]; }
+          if [ -n "$FORCED" ]; then
+            candidates="$FORCED"
+          elif [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            candidates=$(cd "$ENV_PATH" && for d in */; do [ -f "$d/version.yaml" ] && echo "${d%/}"; done)
+          else
+            candidates=$(git diff --name-only "$BEFORE" "$GITHUB_SHA" -- "$ENV_PATH/*/version.yaml" "$ENV_PATH/*/values.yaml" \
+                         | sed "s#^$ENV_PATH/##" | cut -d/ -f1 | sort -u)
+          fi
+          # An environment with an empty pin has never been promoted to: nothing to deploy.
+          envs=$(for e in $candidates; do pinned "$e" && echo "$e"; done | jq -R . | jq -sc 'map(select(length>0))')
+          echo "envs=$envs" >> "$GITHUB_OUTPUT"
+          echo "Environments to deploy: \`$envs\`" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: detect
+    if: needs.detect.outputs.envs != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        env: ${{ fromJSON(needs.detect.outputs.envs) }}
+    # Shows up under Deployments on the repo page; per-environment secrets live here too.
+    environment: ${{ matrix.env }}
+    # Never two deploys to the same environment at once.
+    concurrency:
+      group: deploy-${{ github.repository }}-${{ matrix.env }}
+      cancel-in-progress: false
+    permissions:
+      contents: write        # append to the deploy-log branch
+      pull-requests: read    # look up who approved
+      packages: read         # pull the chart and image
+      id-token: write        # OIDC to the cloud, no stored keys
+    env:
+      ENV_DIR: ${{ inputs.env-path }}/${{ matrix.env }}
+      DEPLOY_TIMEOUT: 3m
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.3   # pin it, so a runner update can't change deploy behaviour
+
+      # ---- cluster access ---------------------------------------------------------------
+      - name: Create a throwaway cluster (demo target)
+        if: inputs.target == 'kind'
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: ${{ inputs.client }}-${{ matrix.env }}
+
+      # Pick ONE per real target and delete the rest:
+      #   IBM Cloud: open question (see README). Likely ibmcloud login with a trusted profile + ks cluster config
+      #   AWS:    aws-actions/configure-aws-credentials (role-to-assume) + aws eks update-kubeconfig
+      #   Azure:  azure/login (OIDC) + azure/aks-set-context
+      #   GCP:    google-github-actions/auth (workload identity) + get-gke-credentials
+      # The kubeconfig secret below works everywhere but is a long-lived credential: Level 0 only.
+      - name: Log in to the cluster (real target)
+        if: inputs.target == 'cluster'
+        env:
+          KCFG: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          mkdir -p ~/.kube && echo "$KCFG" | base64 -d > ~/.kube/config && chmod 600 ~/.kube/config
+          kubectl version
+
+      # In a real cluster the platform already provides these. On the throwaway one we stand them in:
+      # the registry pull secret, and the app secret the secret manager would create.
+      - name: Stand in for the platform (demo target)
+        if: inputs.target == 'kind'
+        env:
+          NS: ${{ inputs.namespace }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          kubectl create namespace "$NS"
+          kubectl -n "$NS" create secret docker-registry ghcr-pull \
+            --docker-server=ghcr.io --docker-username="${{ github.actor }}" --docker-password="$TOKEN"
+          secret=$(sed -n 's/^secretName:[[:space:]]*//p' "$ENV_DIR/values.yaml")
+          [ -n "$secret" ] && kubectl -n "$NS" create secret generic "$secret" --from-literal=BILLING_API_KEY=demo-not-real
+          true
+
+      - name: Log in to the chart registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      # The throwaway cluster starts empty. Install what this environment ran before the merge,
+      # so the next step is a true upgrade and a failure has something to roll back to.
+      - name: Restore the previous release (demo target)
+        if: inputs.target == 'kind' && github.event.before != '' && github.event.before != '0000000000000000000000000000000000000000'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          prev=$(mktemp -d)
+          git show "$BEFORE:$ENV_DIR/version.yaml" > "$prev/version.yaml" 2>/dev/null || exit 0
+          git show "$BEFORE:$ENV_DIR/values.yaml"  > "$prev/values.yaml"  2>/dev/null || exit 0
+          if ! grep -qE '^chart:[[:space:]]*[^[:space:]"]' "$prev/version.yaml"; then
+            echo "No previous pin: this is the first deploy of ${{ matrix.env }}."; exit 0
+          fi
+          echo "Restoring what ${{ matrix.env }} ran before this merge:"; cat "$prev/version.yaml"
+          deploy-templates/scripts/helm-deploy.sh "$prev" "${{ inputs.release }}" "${{ inputs.namespace }}" "${{ inputs.chart }}"
+
+      # ---- the deploy --------------------------------------------------------------------
+      - name: Deploy
+        id: deploy
+        run: |
+          set -o pipefail
+          deploy-templates/scripts/helm-deploy.sh "$ENV_DIR" "${{ inputs.release }}" "${{ inputs.namespace }}" "${{ inputs.chart }}" | tee deploy.out
+        continue-on-error: true
+
+      - name: Smoke test (staging)
+        id: smoke
+        if: matrix.env == 'staging' && steps.deploy.outcome == 'success'
+        run: helm test "${{ inputs.release }}" --namespace "${{ inputs.namespace }}" --timeout 2m
+
+      - name: What is running now
+        if: always()
+        env:
+          NS: ${{ inputs.namespace }}
+          REL: ${{ inputs.release }}
+        run: |
+          {
+            echo "### ${{ matrix.env }}"
+            echo '```'
+            helm history "$REL" -n "$NS" --max 5 2>&1 || true
+            echo
+            echo "image: $(kubectl -n "$NS" get deploy "$REL" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>&1)"
+            kubectl -n "$NS" port-forward "svc/$REL" 8080:80 >/dev/null 2>&1 & pf=$!; sleep 3
+            echo "GET / -> $(curl -s --max-time 5 localhost:8080/ || echo unreachable)"
+            kill $pf 2>/dev/null || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Find the approver
+        id: who
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].number // empty' || true)
+          who=""
+          [ -n "$pr" ] && who=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/reviews" --jq '[.[]|select(.state=="APPROVED")|.user.login]|last // empty' || true)
+          [ -z "$who" ] && who="auto:${{ github.actor }}"
+          echo "who=$who" >> "$GITHUB_OUTPUT"
+
+      # The log lives on its own branch so branch protection on main never blocks it,
+      # and log commits never trigger another deploy.
+      - name: Append to the deploy log
+        if: always()
+        env:
+          ENVIRONMENT: ${{ matrix.env }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          result=$(grep -o 'RESULT=.*' deploy.out 2>/dev/null | tail -1 | cut -d= -f2)
+          [ -z "$result" ] && result=failed
+          [ "${{ steps.smoke.outcome }}" = "failure" ] && result=smoke-failed
+          chart=$(sed -n "s/^chart:[[:space:]]*//p" "$ENV_DIR/version.yaml")
+          digest=$(sed -n "s/^digest:[[:space:]]*//p" "$ENV_DIR/version.yaml")
+          cp deploy-templates/scripts/record-deploy.sh /tmp/record-deploy.sh
+          git config user.name deploy-bot
+          git config user.email deploy-bot@users.noreply.github.com
+          for i in 1 2 3; do
+            if git fetch -q origin deploy-log 2>/dev/null; then
+              git switch -q -f -C deploy-log origin/deploy-log
+            else
+              git switch -q -f --orphan deploy-log && git rm -rqf --ignore-unmatch . >/dev/null
+            fi
+            /tmp/record-deploy.sh deploy-log.csv "${{ inputs.client }}" "$ENVIRONMENT" "$chart" "$digest" "${{ steps.who.outputs.who }}" "$result" "$RUN"
+            git add deploy-log.csv && git commit -qm "deploy-log: $ENVIRONMENT $chart $result"
+            git push -q origin deploy-log && break
+            sleep $((i*3))
+          done
+          { echo; echo "Deploy log line:"; echo '```'; tail -1 deploy-log.csv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail the job if the deploy failed
+        if: steps.deploy.outcome != 'success' || steps.smoke.outcome == 'failure'
+        run: exit 1

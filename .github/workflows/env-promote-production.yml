@@ -1,0 +1,44 @@
+# [env-acme] One click: copy what staging runs into a production PR, with the staging evidence attached.
+name: env-promote-production
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  read-staging:
+    runs-on: ubuntu-latest
+    outputs:
+      chart: ${{ steps.v.outputs.chart }}
+      digest: ${{ steps.v.outputs.digest }}
+      evidence: ${{ steps.v.outputs.evidence }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: v
+        run: |
+          chart=$(yq .chart env-acme/staging/version.yaml)
+          digest=$(yq .digest env-acme/staging/version.yaml)
+          last=$(git show origin/deploy-log:deploy-log.csv 2>/dev/null | awk -F, '$3=="staging"' | tail -1)
+          case "$last" in
+            *,"$chart","$digest",*,ok,*) ;;
+            *) echo "::error::The last staging deploy is not an ok deploy of the pinned $chart: ${last:-none}"; exit 1 ;;
+          esac
+          echo "chart=$chart" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "evidence=Staging evidence (deploy log): \`$last\`" >> "$GITHUB_OUTPUT"
+
+  open-pr:
+    needs: read-staging
+    uses: ./.github/workflows/tpl-promote.yml
+    with:
+      env-repo: ${{ github.repository }}
+      env-path: env-acme
+      environment: production
+      chart-version: ${{ needs.read-staging.outputs.chart }}
+      digest: ${{ needs.read-staging.outputs.digest }}
+      auto-merge: false
+      evidence: ${{ needs.read-staging.outputs.evidence }}
+    secrets: inherit

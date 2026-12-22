@@ -1,0 +1,7 @@
+apiVersion: v2
+name: acme-pilot
+description: Acme pilot service
+type: application
+# CI overrides both at package time: version 0.0.0-<short sha>, appVersion <full sha>.
+version: 0.0.0-dev
+appVersion: dev

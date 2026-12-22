@@ -1,0 +1,3 @@
+# Changed only by promotion PRs. CI opens one after every merge to acme-pilot.
+chart: ""
+digest: ""

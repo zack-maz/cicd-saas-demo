@@ -1,0 +1,4 @@
+# main is protected by a ruleset: required check "validate", Code Owner review, 0 general approvals.
+# So a PR that only touches staging merges on green checks (auto-merge), while any PR that
+# touches production needs the named approver. Don't add staging here: it would block auto-merge.
+/env-acme/production/    @zack-maz

@@ -1,0 +1,47 @@
+# [env-acme] The required check on every pull request. Staging auto-merge waits for this.
+# It runs on every PR (no path filter) so the required check is never left "expected".
+name: env-validate
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CHART: oci://ghcr.io/${{ github.repository_owner }}/charts/acme-pilot
+      IMAGE: ghcr.io/${{ github.repository_owner }}/acme-pilot
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.3
+      - name: Log in to the registry
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Pins are well formed, exist, and render
+        run: |
+          git fetch -q --depth=1 origin "${{ github.base_ref }}"
+          for env in staging production; do
+            f="env-acme/$env/version.yaml"
+            chart=$(sed -n 's/^chart:[[:space:]]*//p' "$f" | tr -d "\"'")
+            digest=$(sed -n 's/^digest:[[:space:]]*//p' "$f" | tr -d "\"'")
+            if [ -z "$chart$digest" ]; then
+              # Never promoted to. Allowed only if main agrees, so a PR can't blank a live pin.
+              base=$(git show "origin/${{ github.base_ref }}:$f" 2>/dev/null | sed -n 's/^chart:[[:space:]]*//p' | tr -d "\"'") || true
+              [ -z "$base" ] || { echo "::error file=$f::pin removed (main has '$base')"; exit 1; }
+              echo "$env: not deployed yet"; continue
+            fi
+            [[ "$chart" =~ ^0\.0\.0-[0-9a-f]{7}$ ]] || { echo "::error file=$f::bad chart version '$chart'"; exit 1; }
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error file=$f::bad digest '$digest'"; exit 1; }
+            docker buildx imagetools inspect "$IMAGE@$digest" > /dev/null \
+              || { echo "::error file=$f::image $digest not in registry"; exit 1; }
+            helm template acme-pilot "$CHART" --version "$chart" -f "env-acme/$env/values.yaml" \
+              --set-string image.digest="$digest" > /dev/null
+            echo "$env ok: $chart $digest"
+          done

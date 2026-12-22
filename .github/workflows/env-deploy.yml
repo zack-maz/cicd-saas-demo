@@ -1,0 +1,30 @@
+# [env-acme] Merge equals deploy. All logic lives in the deploy templates.
+name: env-deploy
+on:
+  push:
+    branches: [main]
+    paths: ['env-acme/staging/**', 'env-acme/production/**']
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Redeploy one environment as pinned (no version change)
+        type: choice
+        options: [staging, production]
+
+jobs:
+  deploy:
+    uses: ./.github/workflows/tpl-deploy.yml
+    with:
+      client: acme
+      release: acme-pilot
+      namespace: acme-pilot
+      chart: oci://ghcr.io/${{ github.repository_owner }}/charts/acme-pilot
+      env-path: env-acme
+      environment: ${{ inputs.environment || '' }}
+      target: kind        # SaaS on IBM Cloud: switch to `cluster` once cluster login is decided
+    permissions:
+      contents: write
+      pull-requests: read
+      packages: read
+      id-token: write
+    secrets: inherit
