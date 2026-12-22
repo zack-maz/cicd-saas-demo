@@ -5,3 +5,7 @@ type: application
 # CI overrides both at package time: version 0.0.0-<short sha>, appVersion <full sha>.
 version: 0.0.0-dev
 appVersion: dev
+# Helm copies sources[0] into the OCI annotation org.opencontainers.image.source, which links the
+# chart package to this repo in GHCR. Without it the workflow token can't read back what it pushed.
+sources:
+  - https://github.com/zack-maz/cicd-saas-demo
